@@ -1,0 +1,885 @@
+# backend/app/api/v1/sellers.py
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+from datetime import datetime, timedelta
+
+from app.core.database import get_db
+from app.api.deps import get_current_user, get_current_seller
+from app.models.seller import Seller, Product, ProductCategory
+from app.models.breeder import Order, OrderStatus
+from app.schemas.seller import (
+    SellerDashboard,
+    ProductCreate,
+    ProductUpdate,
+    ProductResponse,
+    SellerAnalytics
+)
+
+router = APIRouter()
+
+
+@router.get("/dashboard", response_model=SellerDashboard)
+async def get_seller_dashboard(
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Get seller dashboard overview with real-time stats"""
+    # Calculate product stats
+    total_products = db.query(Product).filter(Product.seller_id == current_seller.id).count()
+    active_products = db.query(Product).filter(
+        Product.seller_id == current_seller.id,
+        Product.stock > 0
+    ).count()
+    out_of_stock = db.query(Product).filter(
+        Product.seller_id == current_seller.id,
+        Product.stock == 0
+    ).count()
+    low_stock = db.query(Product).filter(
+        Product.seller_id == current_seller.id,
+        Product.stock > 0,
+        Product.stock <= Product.low_stock_threshold
+    ).count()
+    
+    # Calculate order stats
+    today = datetime.utcnow().date()
+    week_start = today - timedelta(days=7)
+    month_start = today - timedelta(days=30)
+    
+    today_orders = db.query(Order).filter(
+        Order.seller_id == current_seller.id,
+        func.date(Order.created_at) == today
+    ).count()
+    
+    week_orders = db.query(Order).filter(
+        Order.seller_id == current_seller.id,
+        Order.created_at >= week_start
+    ).count()
+    
+    month_orders = db.query(Order).filter(
+        Order.seller_id == current_seller.id,
+        Order.created_at >= month_start
+    ).count()
+    
+    pending_orders = db.query(Order).filter(
+        Order.seller_id == current_seller.id,
+        Order.status == OrderStatus.PENDING
+    ).count()
+    
+    # Calculate revenue
+    today_revenue = db.query(func.sum(Order.amount)).filter(
+        Order.seller_id == current_seller.id,
+        func.date(Order.created_at) == today,
+        Order.payment_status == "completed"
+    ).scalar() or 0
+    
+    week_revenue = db.query(func.sum(Order.amount)).filter(
+        Order.seller_id == current_seller.id,
+        Order.created_at >= week_start,
+        Order.payment_status == "completed"
+    ).scalar() or 0
+    
+    month_revenue = db.query(func.sum(Order.amount)).filter(
+        Order.seller_id == current_seller.id,
+        Order.created_at >= month_start,
+        Order.payment_status == "completed"
+    ).scalar() or 0
+    
+    # Top products
+    top_products = db.query(
+        Product,
+        func.count(Order.id).label("sales_count"),
+        func.sum(Order.amount).label("revenue")
+    ).join(
+        Order, Order.product_id == Product.id
+    ).filter(
+        Product.seller_id == current_seller.id,
+        Order.payment_status == "completed"
+    ).group_by(Product.id).order_by(
+        func.count(Order.id).desc()
+    ).limit(5).all()
+    
+    # Recent orders
+    recent_orders = db.query(Order).filter(
+        Order.seller_id == current_seller.id
+    ).order_by(Order.created_at.desc()).limit(10).all()
+    
+    return SellerDashboard(
+        stats={
+            "products": {
+                "total": total_products,
+                "active": active_products,
+                "out_of_stock": out_of_stock,
+                "low_stock": low_stock
+            },
+            "orders": {
+                "today": today_orders,
+                "this_week": week_orders,
+                "this_month": month_orders,
+                "pending": pending_orders
+            },
+            "revenue": {
+                "today": today_revenue,
+                "this_week": week_revenue,
+                "this_month": month_revenue
+            }
+        },
+        top_products=[
+            {
+                "id": p.Product.id,
+                "name": p.Product.name,
+                "category": p.Product.category,
+                "sales": p.sales_count,
+                "revenue": p.revenue,
+                "stock": p.Product.stock
+            } for p in top_products
+        ],
+        recent_orders=recent_orders
+    )
+
+
+@router.post("/products", response_model=ProductResponse)
+async def create_product(
+    product_data: ProductCreate,
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Create a new product listing"""
+    product = Product(
+        **product_data.dict(),
+        seller_id=current_seller.id
+    )
+    db.add(product)
+    db.commit()
+    db.refresh(product)
+    
+    # Emit WebSocket event for real-time update
+    # await websocket_manager.emit("product_created", {
+    #     "seller_id": current_seller.id,
+    #     "product": product.dict()
+    # })
+    
+    return product
+
+
+@router.get("/products", response_model=List[ProductResponse])
+async def get_seller_products(
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    stock_status: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Get seller's products with filters"""
+    query = db.query(Product).filter(Product.seller_id == current_seller.id)
+    
+    if category:
+        query = query.filter(Product.category == category)
+    
+    if search:
+        query = query.filter(
+            Product.name.ilike(f"%{search}%") |
+            Product.description.ilike(f"%{search}%")
+        )
+    
+    if stock_status:
+        if stock_status == "in_stock":
+            query = query.filter(Product.stock > 0)
+        elif stock_status == "out_of_stock":
+            query = query.filter(Product.stock == 0)
+        elif stock_status == "low_stock":
+            query = query.filter(
+                Product.stock > 0,
+                Product.stock <= Product.low_stock_threshold
+            )
+    
+    products = query.offset(skip).limit(limit).all()
+    return products
+
+
+@router.put("/products/{product_id}", response_model=ProductResponse)
+async def update_product(
+    product_id: int,
+    product_update: ProductUpdate,
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Update product details"""
+    product = db.query(Product).filter(
+        Product.id == product_id,
+        Product.seller_id == current_seller.id
+    ).first()
+    
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found"
+        )
+    
+    update_data = product_update.dict(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(product, field, value)
+    
+    db.commit()
+    db.refresh(product)
+    
+    return product
+
+
+@router.delete("/products/{product_id}")
+async def delete_product(
+    product_id: int,
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Delete a product"""
+    product = db.query(Product).filter(
+        Product.id == product_id,
+        Product.seller_id == current_seller.id
+    ).first()
+    
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found"
+        )
+    
+    db.delete(product)
+    db.commit()
+    
+    return {"message": "Product deleted successfully"}
+
+
+@router.post("/products/{product_id}/images")
+async def upload_product_images(
+    product_id: int,
+    files: List[UploadFile] = File(...),
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Upload product images"""
+    product = db.query(Product).filter(
+        Product.id == product_id,
+        Product.seller_id == current_seller.id
+    ).first()
+    
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found"
+        )
+    
+    # Validate file types
+    allowed_types = ["image/jpeg", "image/png", "image/webp"]
+    for file in files:
+        if file.content_type not in allowed_types:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid file type: {file.content_type}"
+            )
+    
+    # TODO: Upload to S3 and update product images
+    image_urls = []
+    for file in files:
+        # Mock S3 upload
+        image_url = f"https://s3.amazonaws.com/petpals/products/{product_id}/{file.filename}"
+        image_urls.append(image_url)
+    
+    product.images = product.images + image_urls if product.images else image_urls
+    db.commit()
+    
+    return {"message": "Images uploaded successfully", "urls": image_urls}
+
+
+@router.get("/analytics", response_model=SellerAnalytics)
+async def get_seller_analytics(
+    period: str = "month",  # day, week, month, year
+    current_seller: Seller = Depends(get_current_seller),
+    db: Session = Depends(get_db)
+):
+    """Get detailed seller analytics"""
+    # Calculate date range
+    end_date = datetime.utcnow()
+    if period == "day":
+        start_date = end_date - timedelta(days=1)
+    elif period == "week":
+        start_date = end_date - timedelta(days=7)
+    elif period == "month":
+        start_date = end_date - timedelta(days=30)
+    else:  # year
+        start_date = end_date - timedelta(days=365)
+    
+    # Sales trend
+    sales_data = db.query(
+        func.date(Order.created_at).label("date"),
+        func.count(Order.id).label("orders"),
+        func.sum(Order.amount).label("revenue")
+    ).filter(
+        Order.seller_id == current_seller.id,
+        Order.created_at >= start_date,
+        Order.payment_status == "completed"
+    ).group_by(func.date(Order.created_at)).all()
+    
+    # Category performance
+    category_data = db.query(
+        Product.category,
+        func.count(Order.id).label("sales"),
+        func.sum(Order.amount).label("revenue")
+    ).join(Order, Order.product_id == Product.id).filter(
+        Product.seller_id == current_seller.id,
+        Order.created_at >= start_date,
+        Order.payment_status == "completed"
+    ).group_by(Product.category).all()
+    
+    # Calculate metrics
+    total_revenue = sum(s.revenue for s in sales_data)
+    total_orders = sum(s.orders for s in sales_data)
+    avg_order_value = total_revenue / total_orders if total_orders > 0 else 0
+    
+    # Views and conversion
+    total_views = db.query(func.sum(Product.views)).filter(
+        Product.seller_id == current_seller.id
+    ).scalar() or 0
+    
+    conversion_rate = (total_orders / total_views * 100) if total_views > 0 else 0
+    
+    return SellerAnalytics(
+        period=period,
+        total_revenue=total_revenue,
+        total_orders=total_orders,
+        average_order_value=avg_order_value,
+        conversion_rate=conversion_rate,
+        sales_trend=[
+            {"date": s.date, "orders": s.orders, "revenue": s.revenue}
+            for s in sales_data
+        ],
+        category_performance=[
+            {"category": c.category, "sales": c.sales, "revenue": c.revenue}
+            for c in category_data
+        ]
+    )
+
+
+# backend/app/api/v1/licenses.py
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from sqlalchemy.orm import Session
+from datetime import datetime, timedelta
+
+from app.core.database import get_db
+from app.api.deps import get_current_user, get_current_breeder, require_admin
+from app.models.breeder import Breeder, LicenseVerification, LicenseStatus
+from app.schemas.license import (
+    LicenseSubmission,
+    LicenseVerificationResponse,
+    LicenseReview,
+    AdminLicenseList
+)
+
+router = APIRouter()
+
+
+@router.post("/submit", response_model=LicenseVerificationResponse)
+async def submit_license_verification(
+    license_data: LicenseSubmission,
+    files: List[UploadFile] = File(...),
+    current_breeder: Breeder = Depends(get_current_breeder),
+    db: Session = Depends(get_db)
+):
+    """Submit license for verification"""
+    # Check if already submitted
+    existing = db.query(LicenseVerification).filter(
+        LicenseVerification.breeder_id == current_breeder.id,
+        LicenseVerification.status.in_([LicenseStatus.PENDING, LicenseStatus.VERIFIED])
+    ).first()
+    
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="License verification already submitted or approved"
+        )
+    
+    # Validate files
+    allowed_types = ["application/pdf", "image/jpeg", "image/png"]
+    document_urls = []
+    
+    for file in files:
+        if file.content_type not in allowed_types:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid file type: {file.content_type}"
+            )
+        
+        # TODO: Upload to S3
+        doc_url = f"https://s3.amazonaws.com/petpals/licenses/{current_breeder.id}/{file.filename}"
+        document_urls.append(doc_url)
+    
+    # Create verification record
+    verification = LicenseVerification(
+        breeder_id=current_breeder.id,
+        license_number=license_data.license_number,
+        issuing_authority=license_data.issuing_authority,
+        issue_date=license_data.issue_date,
+        expiry_date=license_data.expiry_date,
+        document_urls=document_urls,
+        status=LicenseStatus.PENDING,
+        submitted_at=datetime.utcnow()
+    )
+    
+    db.add(verification)
+    db.commit()
+    db.refresh(verification)
+    
+    # Emit WebSocket event for admin notification
+    # await websocket_manager.emit("license_submitted", {
+    #     "breeder_id": current_breeder.id,
+    #     "verification_id": verification.id
+    # })
+    
+    return verification
+
+
+@router.get("/status", response_model=LicenseVerificationResponse)
+async def get_license_status(
+    current_breeder: Breeder = Depends(get_current_breeder),
+    db: Session = Depends(get_db)
+):
+    """Get current license verification status"""
+    verification = db.query(LicenseVerification).filter(
+        LicenseVerification.breeder_id == current_breeder.id
+    ).order_by(LicenseVerification.submitted_at.desc()).first()
+    
+    if not verification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No license verification found"
+        )
+    
+    return verification
+
+
+# Admin endpoints
+@router.get("/admin/pending", response_model=List[AdminLicenseList])
+async def get_pending_verifications(
+    skip: int = 0,
+    limit: int = 20,
+    current_user = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Get pending license verifications for admin review"""
+    verifications = db.query(LicenseVerification).join(
+        Breeder
+    ).filter(
+        LicenseVerification.status == LicenseStatus.PENDING
+    ).offset(skip).limit(limit).all()
+    
+    return [
+        {
+            "verification": v,
+            "breeder": v.breeder
+        } for v in verifications
+    ]
+
+
+@router.get("/admin/{verification_id}", response_model=AdminLicenseList)
+async def get_verification_details(
+    verification_id: int,
+    current_user = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Get detailed verification information for admin review"""
+    verification = db.query(LicenseVerification).filter(
+        LicenseVerification.id == verification_id
+    ).first()
+    
+    if not verification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Verification not found"
+        )
+    
+    return {
+        "verification": verification,
+        "breeder": verification.breeder
+    }
+
+
+@router.post("/admin/{verification_id}/review")
+async def review_license_verification(
+    verification_id: int,
+    review_data: LicenseReview,
+    current_user = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Approve or reject license verification"""
+    verification = db.query(LicenseVerification).filter(
+        LicenseVerification.id == verification_id
+    ).first()
+    
+    if not verification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Verification not found"
+        )
+    
+    if verification.status != LicenseStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification already processed"
+        )
+    
+    # Update verification status
+    verification.status = review_data.status
+    verification.admin_notes = review_data.notes
+    verification.reviewed_by = current_user.id
+    verification.reviewed_at = datetime.utcnow()
+    
+    if review_data.status == LicenseStatus.REJECTED:
+        verification.rejection_reason = review_data.rejection_reason
+    
+    # Update breeder license status
+    breeder = verification.breeder
+    breeder.license_status = review_data.status
+    breeder.license_verified_at = datetime.utcnow() if review_data.status == LicenseStatus.VERIFIED else None
+    
+    db.commit()
+    
+    # Emit WebSocket event for real-time notification
+    # await websocket_manager.emit(f"license_{review_data.status}", {
+    #     "breeder_id": breeder.id,
+    #     "verification_id": verification.id,
+    #     "status": review_data.status
+    # })
+    
+    return {
+        "message": f"License verification {review_data.status}",
+        "verification_id": verification.id
+    }
+
+
+# backend/app/api/v1/payments.py
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+import razorpay
+from datetime import datetime, timedelta
+
+from app.core.database import get_db
+from app.core.config import settings
+from app.api.deps import get_current_user
+from app.models.payment import Payment, PaymentStatus, EscrowTransaction, EscrowStatus
+from app.models.breeder import Order, OrderStatus
+from app.schemas.payment import (
+    PaymentCreate,
+    PaymentResponse,
+    EscrowResponse,
+    PaymentVerification
+)
+
+router = APIRouter()
+
+# Initialize Razorpay client
+razorpay_client = razorpay.Client(
+    auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
+)
+
+
+@router.post("/create-order", response_model=PaymentResponse)
+async def create_payment_order(
+    payment_data: PaymentCreate,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Create Razorpay order for payment"""
+    # Get order details
+    order = db.query(Order).filter(
+        Order.id == payment_data.order_id,
+        Order.buyer_id == current_user.id
+    ).first()
+    
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found"
+        )
+    
+    if order.payment_status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Order already paid"
+        )
+    
+    # Calculate total amount with fees
+    processing_fee = order.amount * 0.02  # 2% processing fee
+    escrow_fee = order.amount * 0.01  # 1% escrow fee
+    total_amount = order.amount + processing_fee + escrow_fee
+    
+    # Create Razorpay order
+    razorpay_order = razorpay_client.order.create({
+        "amount": int(total_amount * 100),  # Amount in paise
+        "currency": "INR",
+        "payment_capture": 1,
+        "notes": {
+            "order_id": str(order.id),
+            "buyer_id": str(current_user.id),
+            "escrow_enabled": "true"
+        }
+    })
+    
+    # Create payment record
+    payment = Payment(
+        order_id=order.id,
+        user_id=current_user.id,
+        amount=total_amount,
+        processing_fee=processing_fee,
+        escrow_fee=escrow_fee,
+        razorpay_order_id=razorpay_order["id"],
+        payment_method=payment_data.payment_method,
+        emi_months=payment_data.emi_months,
+        status=PaymentStatus.PENDING
+    )
+    
+    db.add(payment)
+    db.commit()
+    db.refresh(payment)
+    
+    return {
+        "payment_id": payment.id,
+        "razorpay_order_id": razorpay_order["id"],
+        "amount": total_amount,
+        "currency": "INR",
+        "key_id": settings.RAZORPAY_KEY_ID
+    }
+
+
+@router.post("/verify", response_model=EscrowResponse)
+async def verify_payment(
+    verification_data: PaymentVerification,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Verify payment and create escrow transaction"""
+    # Get payment record
+    payment = db.query(Payment).filter(
+        Payment.razorpay_order_id == verification_data.razorpay_order_id
+    ).first()
+    
+    if not payment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment not found"
+        )
+    
+    # Verify payment signature
+    try:
+        razorpay_client.utility.verify_payment_signature({
+            "razorpay_order_id": verification_data.razorpay_order_id,
+            "razorpay_payment_id": verification_data.razorpay_payment_id,
+            "razorpay_signature": verification_data.razorpay_signature
+        })
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid payment signature"
+        )
+    
+    # Update payment status
+    payment.razorpay_payment_id = verification_data.razorpay_payment_id
+    payment.razorpay_signature = verification_data.razorpay_signature
+    payment.status = PaymentStatus.COMPLETED
+    payment.paid_at = datetime.utcnow()
+    
+    # Update order
+    order = payment.order
+    order.payment_status = "completed"
+    order.status = OrderStatus.PROCESSING
+    
+    # Create escrow transaction
+    escrow = EscrowTransaction(
+        payment_id=payment.id,
+        order_id=order.id,
+        amount=order.amount,  # Original amount goes to escrow
+        release_date=datetime.utcnow() + timedelta(days=7),  # 7 days hold
+        status=EscrowStatus.ACTIVE
+    )
+    
+    db.add(escrow)
+    db.commit()
+    db.refresh(escrow)
+    
+    # Emit WebSocket event
+    # await websocket_manager.emit("payment_completed", {
+    #     "order_id": order.id,
+    #     "payment_id": payment.id,
+    #     "escrow_id": escrow.id
+    # })
+    
+    return escrow
+
+
+@router.get("/escrow/{order_id}", response_model=EscrowResponse)
+async def get_escrow_status(
+    order_id: int,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Get escrow transaction status"""
+    escrow = db.query(EscrowTransaction).filter(
+        EscrowTransaction.order_id == order_id
+    ).first()
+    
+    if not escrow:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Escrow transaction not found"
+        )
+    
+    # Verify user has access
+    order = escrow.order
+    if order.buyer_id != current_user.id and order.breeder_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied"
+        )
+    
+    return escrow
+
+
+@router.post("/escrow/{escrow_id}/release")
+async def release_escrow_payment(
+    escrow_id: int,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Release escrow payment to breeder (buyer confirms receipt)"""
+    escrow = db.query(EscrowTransaction).filter(
+        EscrowTransaction.id == escrow_id
+    ).first()
+    
+    if not escrow:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Escrow transaction not found"
+        )
+    
+    # Verify buyer is releasing
+    if escrow.order.buyer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only buyer can release payment"
+        )
+    
+    if escrow.status != EscrowStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Escrow not active"
+        )
+    
+    # Release payment
+    escrow.status = EscrowStatus.RELEASED
+    escrow.released_at = datetime.utcnow()
+    escrow.released_by = current_user.id
+    
+    # Update order status
+    escrow.order.status = OrderStatus.COMPLETED
+    escrow.order.completed_at = datetime.utcnow()
+    
+    # TODO: Initiate actual payment transfer to breeder
+    
+    db.commit()
+    
+    # Emit WebSocket event
+    # await websocket_manager.emit("escrow_released", {
+    #     "escrow_id": escrow.id,
+    #     "order_id": escrow.order_id,
+    #     "amount": escrow.amount
+    # })
+    
+    return {"message": "Payment released successfully"}
+
+
+@router.post("/escrow/{escrow_id}/dispute")
+async def dispute_escrow_transaction(
+    escrow_id: int,
+    reason: str,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Initiate dispute for escrow transaction"""
+    escrow = db.query(EscrowTransaction).filter(
+        EscrowTransaction.id == escrow_id
+    ).first()
+    
+    if not escrow:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Escrow transaction not found"
+        )
+    
+    # Verify user is involved in transaction
+    order = escrow.order
+    if order.buyer_id != current_user.id and order.breeder_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied"
+        )
+    
+    if escrow.status != EscrowStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Can only dispute active escrow"
+        )
+    
+    # Create dispute
+    escrow.status = EscrowStatus.DISPUTED
+    escrow.dispute_reason = reason
+    escrow.disputed_by = current_user.id
+    escrow.disputed_at = datetime.utcnow()
+    
+    # Update order status
+    order.status = OrderStatus.DISPUTED
+    
+    db.commit()
+    
+    # Emit WebSocket event for admin notification
+    # await websocket_manager.emit("escrow_disputed", {
+    #     "escrow_id": escrow.id,
+    #     "order_id": order.id,
+    #     "disputed_by": current_user.id,
+    #     "reason": reason
+    # })
+    
+    return {"message": "Dispute initiated. Our team will review and contact you."}
+
+
+# WebSocket manager for real-time updates
+class WebSocketManager:
+    def __init__(self):
+        self.active_connections = {}
+    
+    async def connect(self, websocket, client_id):
+        await websocket.accept()
+        self.active_connections[client_id] = websocket
+    
+    def disconnect(self, client_id):
+        if client_id in self.active_connections:
+            del self.active_connections[client_id]
+    
+    async def emit(self, event, data):
+        # Broadcast to all connected clients
+        for client_id, websocket in self.active_connections.items():
+            try:
+                await websocket.send_json({
+                    "event": event,
+                    "data": data,
+                    "timestamp": datetime.utcnow().isoformat()
+                })
+            except:
+                # Remove disconnected clients
+                self.disconnect(client_id)
+
+# Initialize WebSocket manager
+websocket_manager = WebSocketManager()

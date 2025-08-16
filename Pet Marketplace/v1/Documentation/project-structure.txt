@@ -1,0 +1,105 @@
+pet-marketplace/
+├── frontend/                      # Next.js + React + Tailwind
+│   ├── src/
+│   │   ├── app/                  # Next.js 13+ app directory
+│   │   │   ├── layout.tsx
+│   │   │   ├── page.tsx          # Home page
+│   │   │   ├── breeder/
+│   │   │   │   ├── dashboard/
+│   │   │   │   │   └── page.tsx
+│   │   │   │   ├── listings/
+│   │   │   │   │   └── page.tsx
+│   │   │   │   ├── analytics/
+│   │   │   │   │   └── page.tsx
+│   │   │   │   └── profile/
+│   │   │   │       └── page.tsx
+│   │   │   ├── auth/
+│   │   │   │   ├── signin/
+│   │   │   │   │   └── page.tsx
+│   │   │   │   └── signup/
+│   │   │   │       └── page.tsx
+│   │   │   └── api/              # API routes if needed
+│   │   ├── components/
+│   │   │   ├── common/
+│   │   │   │   ├── Header.tsx
+│   │   │   │   ├── Footer.tsx
+│   │   │   │   └── Layout.tsx
+│   │   │   ├── auth/
+│   │   │   │   ├── SignInForm.tsx
+│   │   │   │   ├── SignUpForm.tsx
+│   │   │   │   └── MFAVerification.tsx
+│   │   │   ├── breeder/
+│   │   │   │   ├── DashboardStats.tsx
+│   │   │   │   ├── PetListingCard.tsx
+│   │   │   │   ├── SalesChart.tsx
+│   │   │   │   └── AddPetModal.tsx
+│   │   │   └── ui/
+│   │   │       ├── Button.tsx
+│   │   │       ├── Card.tsx
+│   │   │       └── Input.tsx
+│   │   ├── hooks/
+│   │   │   ├── useAuth.ts
+│   │   │   └── useBreeder.ts
+│   │   ├── lib/
+│   │   │   ├── api.ts            # API client
+│   │   │   └── utils.ts
+│   │   └── types/
+│   │       ├── auth.ts
+│   │       ├── breeder.ts
+│   │       └── pet.ts
+│   ├── public/
+│   │   └── images/
+│   ├── styles/
+│   │   └── globals.css
+│   ├── package.json
+│   ├── next.config.js
+│   ├── tailwind.config.js
+│   └── tsconfig.json
+│
+├── backend/                       # Python FastAPI
+│   ├── app/
+│   │   ├── __init__.py
+│   │   ├── main.py               # FastAPI app entry
+│   │   ├── api/
+│   │   │   ├── __init__.py
+│   │   │   ├── v1/
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── auth.py      # Auth endpoints
+│   │   │   │   ├── breeders.py  # Breeder endpoints
+│   │   │   │   ├── pets.py      # Pet endpoints
+│   │   │   │   └── orders.py    # Order endpoints
+│   │   │   └── deps.py           # Dependencies
+│   │   ├── core/
+│   │   │   ├── __init__.py
+│   │   │   ├── config.py         # Settings
+│   │   │   ├── security.py       # JWT, hashing
+│   │   │   └── database.py       # DB connection
+│   │   ├── models/
+│   │   │   ├── __init__.py
+│   │   │   ├── user.py
+│   │   │   ├── breeder.py
+│   │   │   ├── pet.py
+│   │   │   └── order.py
+│   │   ├── schemas/
+│   │   │   ├── __init__.py
+│   │   │   ├── auth.py
+│   │   │   ├── breeder.py
+│   │   │   └── pet.py
+│   │   ├── crud/
+│   │   │   ├── __init__.py
+│   │   │   ├── user.py
+│   │   │   ├── breeder.py
+│   │   │   └── pet.py
+│   │   └── utils/
+│   │       ├── __init__.py
+│   │       └── razorpay.py       # Payment integration
+│   ├── alembic/                  # DB migrations
+│   │   └── versions/
+│   ├── tests/
+│   ├── requirements.txt
+│   ├── .env.example
+│   └── alembic.ini
+│
+├── docker-compose.yml            # For local development
+├── .gitignore
+└── README.md

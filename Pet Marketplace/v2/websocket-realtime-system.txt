@@ -1,0 +1,571 @@
+# backend/app/core/websocket.py
+from typing import Dict, List, Optional, Set
+from fastapi import WebSocket, WebSocketDisconnect, Depends, HTTPException
+from datetime import datetime
+import json
+import asyncio
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import decode_token
+from app.models.breeder import User, UserRole
+
+
+class ConnectionManager:
+    """Manages WebSocket connections for real-time updates"""
+    
+    def __init__(self):
+        # Store active connections by user type and ID
+        self.active_connections: Dict[str, Dict[str, WebSocket]] = {
+            "buyers": {},
+            "breeders": {},
+            "sellers": {},
+            "admins": {}
+        }
+        # Store user subscriptions to specific channels
+        self.subscriptions: Dict[str, Set[str]] = {}
+        
+    async def connect(self, websocket: WebSocket, user_id: str, user_type: str):
+        """Accept new WebSocket connection"""
+        await websocket.accept()
+        
+        if user_type not in self.active_connections:
+            self.active_connections[user_type] = {}
+            
+        self.active_connections[user_type][user_id] = websocket
+        self.subscriptions[user_id] = set()
+        
+        # Send connection confirmation
+        await self.send_personal_message({
+            "event": "connected",
+            "timestamp": datetime.utcnow().isoformat(),
+            "message": "Connected to real-time updates"
+        }, websocket)
+        
+    def disconnect(self, user_id: str, user_type: str):
+        """Remove WebSocket connection"""
+        if user_type in self.active_connections:
+            self.active_connections[user_type].pop(user_id, None)
+        self.subscriptions.pop(user_id, None)
+        
+    async def subscribe(self, user_id: str, channels: List[str]):
+        """Subscribe user to specific channels"""
+        if user_id in self.subscriptions:
+            self.subscriptions[user_id].update(channels)
+            
+    async def unsubscribe(self, user_id: str, channels: List[str]):
+        """Unsubscribe user from specific channels"""
+        if user_id in self.subscriptions:
+            for channel in channels:
+                self.subscriptions[user_id].discard(channel)
+                
+    async def send_personal_message(self, message: dict, websocket: WebSocket):
+        """Send message to specific WebSocket"""
+        try:
+            await websocket.send_json(message)
+        except Exception as e:
+            print(f"Error sending message: {e}")
+            
+    async def send_to_user(self, user_id: str, user_type: str, message: dict):
+        """Send message to specific user"""
+        if user_type in self.active_connections:
+            if user_id in self.active_connections[user_type]:
+                websocket = self.active_connections[user_type][user_id]
+                await self.send_personal_message(message, websocket)
+                
+    async def broadcast_to_type(self, user_type: str, message: dict):
+        """Broadcast message to all users of a specific type"""
+        if user_type in self.active_connections:
+            disconnected = []
+            for user_id, websocket in self.active_connections[user_type].items():
+                try:
+                    await websocket.send_json(message)
+                except:
+                    disconnected.append(user_id)
+                    
+            # Clean up disconnected clients
+            for user_id in disconnected:
+                self.disconnect(user_id, user_type)
+                
+    async def broadcast_to_channel(self, channel: str, message: dict):
+        """Broadcast message to all users subscribed to a channel"""
+        for user_id, channels in self.subscriptions.items():
+            if channel in channels:
+                # Find user's connection
+                for user_type, connections in self.active_connections.items():
+                    if user_id in connections:
+                        await self.send_personal_message(message, connections[user_id])
+                        
+    async def send_analytics_update(self, user_id: str, user_type: str, analytics_data: dict):
+        """Send real-time analytics update"""
+        message = {
+            "event": "analytics_update",
+            "data": analytics_data,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        await self.send_to_user(user_id, user_type, message)
+        
+    async def send_order_update(self, order_data: dict):
+        """Send order update to relevant parties"""
+        message = {
+            "event": "order_update",
+            "data": order_data,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        
+        # Send to buyer
+        if "buyer_id" in order_data:
+            await self.send_to_user(str(order_data["buyer_id"]), "buyers", message)
+            
+        # Send to seller/breeder
+        if "seller_id" in order_data:
+            await self.send_to_user(str(order_data["seller_id"]), "sellers", message)
+        if "breeder_id" in order_data:
+            await self.send_to_user(str(order_data["breeder_id"]), "breeders", message)
+            
+    async def send_payment_update(self, payment_data: dict):
+        """Send payment/escrow update"""
+        message = {
+            "event": "payment_update",
+            "data": payment_data,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        
+        # Broadcast to relevant users
+        if "user_id" in payment_data:
+            await self.send_to_user(str(payment_data["user_id"]), "buyers", message)
+        if "breeder_id" in payment_data:
+            await self.send_to_user(str(payment_data["breeder_id"]), "breeders", message)
+        if "seller_id" in payment_data:
+            await self.send_to_user(str(payment_data["seller_id"]), "sellers", message)
+            
+    async def send_license_update(self, license_data: dict):
+        """Send license verification update"""
+        message = {
+            "event": "license_update",
+            "data": license_data,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+        
+        # Send to breeder
+        if "breeder_id" in license_data:
+            await self.send_to_user(str(license_data["breeder_id"]), "breeders", message)
+            
+        # Send to all admins
+        await self.broadcast_to_type("admins", message)
+
+
+# Create global WebSocket manager
+manager = ConnectionManager()
+
+
+# backend/app/api/v1/websocket.py
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query
+from sqlalchemy.orm import Session
+from typing import Optional
+import json
+
+from app.core.database import get_db
+from app.core.websocket import manager
+from app.core.security import decode_token
+from app.models.breeder import User
+
+
+router = APIRouter()
+
+
+async def get_current_user_ws(
+    websocket: WebSocket,
+    token: Optional[str] = Query(None),
+    db: Session = Depends(get_db)
+) -> Optional[User]:
+    """Authenticate WebSocket connection"""
+    if not token:
+        await websocket.close(code=1008, reason="Missing authentication token")
+        return None
+        
+    try:
+        payload = decode_token(token)
+        user_id = payload.get("sub")
+        if not user_id:
+            await websocket.close(code=1008, reason="Invalid token")
+            return None
+            
+        user = db.query(User).filter(User.id == int(user_id)).first()
+        if not user:
+            await websocket.close(code=1008, reason="User not found")
+            return None
+            
+        return user
+    except Exception as e:
+        await websocket.close(code=1008, reason="Authentication failed")
+        return None
+
+
+@router.websocket("/ws/{user_type}")
+async def websocket_endpoint(
+    websocket: WebSocket,
+    user_type: str,
+    db: Session = Depends(get_db)
+):
+    """WebSocket endpoint for real-time updates"""
+    # Authenticate user
+    user = await get_current_user_ws(websocket, websocket.query_params.get("token"), db)
+    if not user:
+        return
+        
+    # Validate user type
+    valid_types = {
+        "buyer": ["buyer"],
+        "breeder": ["breeder"],
+        "seller": ["seller", "breeder"],  # Breeders can also be sellers
+        "admin": ["admin"]
+    }
+    
+    if user_type not in valid_types or user.role not in valid_types[user_type]:
+        await websocket.close(code=1008, reason="Invalid user type")
+        return
+        
+    # Connect to WebSocket manager
+    await manager.connect(websocket, str(user.id), user_type + "s")
+    
+    try:
+        while True:
+            # Receive message from client
+            data = await websocket.receive_json()
+            
+            # Handle different message types
+            if data.get("type") == "subscribe":
+                channels = data.get("channels", [])
+                await manager.subscribe(str(user.id), channels)
+                await websocket.send_json({
+                    "event": "subscribed",
+                    "channels": channels,
+                    "timestamp": datetime.utcnow().isoformat()
+                })
+                
+            elif data.get("type") == "unsubscribe":
+                channels = data.get("channels", [])
+                await manager.unsubscribe(str(user.id), channels)
+                await websocket.send_json({
+                    "event": "unsubscribed",
+                    "channels": channels,
+                    "timestamp": datetime.utcnow().isoformat()
+                })
+                
+            elif data.get("type") == "ping":
+                await websocket.send_json({
+                    "event": "pong",
+                    "timestamp": datetime.utcnow().isoformat()
+                })
+                
+    except WebSocketDisconnect:
+        manager.disconnect(str(user.id), user_type + "s")
+        print(f"User {user.id} disconnected from {user_type} WebSocket")
+
+
+# backend/app/services/analytics.py
+from typing import Dict, List
+from datetime import datetime, timedelta
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+import asyncio
+
+from app.models.breeder import Order, Pet, Product, User
+from app.models.payment import Payment, EscrowTransaction
+from app.core.websocket import manager
+
+
+class AnalyticsService:
+    """Service for real-time analytics calculations and updates"""
+    
+    @staticmethod
+    async def calculate_breeder_analytics(breeder_id: int, db: Session) -> Dict:
+        """Calculate real-time analytics for breeder dashboard"""
+        # Time periods
+        today = datetime.utcnow().date()
+        week_start = today - timedelta(days=7)
+        month_start = today - timedelta(days=30)
+        
+        # Sales metrics
+        total_sales = db.query(func.count(Order.id)).filter(
+            Order.breeder_id == breeder_id,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        today_sales = db.query(func.count(Order.id)).filter(
+            Order.breeder_id == breeder_id,
+            func.date(Order.created_at) == today,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        # Revenue metrics
+        total_revenue = db.query(func.sum(Order.amount)).filter(
+            Order.breeder_id == breeder_id,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        month_revenue = db.query(func.sum(Order.amount)).filter(
+            Order.breeder_id == breeder_id,
+            Order.created_at >= month_start,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        # Pet metrics
+        available_pets = db.query(func.count(Pet.id)).filter(
+            Pet.breeder_id == breeder_id,
+            Pet.status == "available"
+        ).scalar() or 0
+        
+        # Views and conversion
+        total_views = db.query(func.sum(Pet.views)).filter(
+            Pet.breeder_id == breeder_id
+        ).scalar() or 0
+        
+        conversion_rate = (total_sales / total_views * 100) if total_views > 0 else 0
+        
+        # Popular breeds
+        popular_breeds = db.query(
+            Pet.breed,
+            func.count(Order.id).label("sales")
+        ).join(Order).filter(
+            Pet.breeder_id == breeder_id,
+            Order.payment_status == "completed"
+        ).group_by(Pet.breed).order_by(func.count(Order.id).desc()).limit(5).all()
+        
+        return {
+            "total_sales": total_sales,
+            "today_sales": today_sales,
+            "total_revenue": total_revenue,
+            "month_revenue": month_revenue,
+            "available_pets": available_pets,
+            "total_views": total_views,
+            "conversion_rate": round(conversion_rate, 2),
+            "popular_breeds": [{"breed": b.breed, "sales": b.sales} for b in popular_breeds]
+        }
+        
+    @staticmethod
+    async def calculate_seller_analytics(seller_id: int, db: Session) -> Dict:
+        """Calculate real-time analytics for seller dashboard"""
+        # Time periods
+        today = datetime.utcnow().date()
+        week_start = today - timedelta(days=7)
+        month_start = today - timedelta(days=30)
+        
+        # Product metrics
+        total_products = db.query(func.count(Product.id)).filter(
+            Product.seller_id == seller_id
+        ).scalar() or 0
+        
+        active_products = db.query(func.count(Product.id)).filter(
+            Product.seller_id == seller_id,
+            Product.stock > 0,
+            Product.is_active == True
+        ).scalar() or 0
+        
+        # Order metrics
+        today_orders = db.query(func.count(Order.id)).filter(
+            Order.seller_id == seller_id,
+            func.date(Order.created_at) == today
+        ).scalar() or 0
+        
+        pending_orders = db.query(func.count(Order.id)).filter(
+            Order.seller_id == seller_id,
+            Order.status.in_(["pending", "processing"])
+        ).scalar() or 0
+        
+        # Revenue metrics
+        today_revenue = db.query(func.sum(Order.amount)).filter(
+            Order.seller_id == seller_id,
+            func.date(Order.created_at) == today,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        month_revenue = db.query(func.sum(Order.amount)).filter(
+            Order.seller_id == seller_id,
+            Order.created_at >= month_start,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        # Category performance
+        category_performance = db.query(
+            Product.category,
+            func.count(Order.id).label("orders"),
+            func.sum(Order.amount).label("revenue")
+        ).join(Order).filter(
+            Product.seller_id == seller_id,
+            Order.payment_status == "completed"
+        ).group_by(Product.category).all()
+        
+        return {
+            "total_products": total_products,
+            "active_products": active_products,
+            "today_orders": today_orders,
+            "pending_orders": pending_orders,
+            "today_revenue": today_revenue,
+            "month_revenue": month_revenue,
+            "category_performance": [
+                {
+                    "category": c.category,
+                    "orders": c.orders,
+                    "revenue": c.revenue
+                } for c in category_performance
+            ]
+        }
+        
+    @staticmethod
+    async def calculate_buyer_analytics(buyer_id: int, db: Session) -> Dict:
+        """Calculate analytics for buyer dashboard"""
+        # Order metrics
+        total_orders = db.query(func.count(Order.id)).filter(
+            Order.buyer_id == buyer_id
+        ).scalar() or 0
+        
+        active_orders = db.query(func.count(Order.id)).filter(
+            Order.buyer_id == buyer_id,
+            Order.status.in_(["pending", "processing", "in_transit"])
+        ).scalar() or 0
+        
+        # Spending metrics
+        total_spent = db.query(func.sum(Order.amount)).filter(
+            Order.buyer_id == buyer_id,
+            Order.payment_status == "completed"
+        ).scalar() or 0
+        
+        # Escrow metrics
+        escrow_active = db.query(func.count(EscrowTransaction.id)).join(Order).filter(
+            Order.buyer_id == buyer_id,
+            EscrowTransaction.status == "active"
+        ).scalar() or 0
+        
+        return {
+            "total_orders": total_orders,
+            "active_orders": active_orders,
+            "total_spent": total_spent,
+            "escrow_active": escrow_active
+        }
+        
+    @staticmethod
+    async def send_periodic_updates(db: Session):
+        """Send periodic analytics updates to all connected users"""
+        while True:
+            try:
+                # Update breeder analytics
+                for user_type in ["breeders", "sellers"]:
+                    for user_id in manager.active_connections.get(user_type, {}).keys():
+                        if user_type == "breeders":
+                            analytics = await AnalyticsService.calculate_breeder_analytics(
+                                int(user_id), db
+                            )
+                        else:
+                            analytics = await AnalyticsService.calculate_seller_analytics(
+                                int(user_id), db
+                            )
+                            
+                        await manager.send_analytics_update(
+                            user_id, user_type, analytics
+                        )
+                        
+                # Update buyer analytics
+                for user_id in manager.active_connections.get("buyers", {}).keys():
+                    analytics = await AnalyticsService.calculate_buyer_analytics(
+                        int(user_id), db
+                    )
+                    await manager.send_analytics_update(
+                        user_id, "buyers", analytics
+                    )
+                    
+            except Exception as e:
+                print(f"Error sending periodic updates: {e}")
+                
+            # Wait before next update
+            await asyncio.sleep(30)  # Update every 30 seconds
+
+
+# backend/app/main.py - Updated with WebSocket support
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+import asyncio
+
+from app.api.v1 import auth, breeders, sellers, licenses, payments, websocket, pets, orders, users
+from app.core.config import settings
+from app.core.database import engine, Base, get_db
+from app.services.analytics import AnalyticsService
+
+
+# Create database tables
+Base.metadata.create_all(bind=engine)
+
+
+# Background tasks
+background_tasks = []
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Handle application lifecycle"""
+    # Startup
+    print("Starting application...")
+    
+    # Start analytics service
+    db = next(get_db())
+    analytics_task = asyncio.create_task(
+        AnalyticsService.send_periodic_updates(db)
+    )
+    background_tasks.append(analytics_task)
+    
+    yield
+    
+    # Shutdown
+    print("Shutting down application...")
+    for task in background_tasks:
+        task.cancel()
+    await asyncio.gather(*background_tasks, return_exceptions=True)
+
+
+# Create FastAPI app
+app = FastAPI(
+    title="PetPals Marketplace API",
+    description="Comprehensive pet marketplace with escrow payments",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Configure CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.BACKEND_CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include routers
+app.include_router(auth.router, prefix="/api/v1/auth", tags=["Authentication"])
+app.include_router(breeders.router, prefix="/api/v1/breeders", tags=["Breeders"])
+app.include_router(sellers.router, prefix="/api/v1/sellers", tags=["Sellers"])
+app.include_router(licenses.router, prefix="/api/v1/licenses", tags=["License Verification"])
+app.include_router(payments.router, prefix="/api/v1/payments", tags=["Payments & Escrow"])
+app.include_router(pets.router, prefix="/api/v1/pets", tags=["Pets"])
+app.include_router(orders.router, prefix="/api/v1/orders", tags=["Orders"])
+app.include_router(users.router, prefix="/api/v1/users", tags=["Users"])
+app.include_router(websocket.router, prefix="/api/v1", tags=["WebSocket"])
+
+
+@app.get("/")
+async def root():
+    return {
+        "message": "Welcome to PetPals Marketplace API",
+        "docs": "/docs",
+        "websocket": "/api/v1/ws/{user_type}"
+    }
+
+
+# Health check endpoint
+@app.get("/health")
+async def health_check():
+    return {
+        "status": "healthy",
+        "timestamp": datetime.utcnow().isoformat()
+    }

@@ -1,0 +1,449 @@
+# backend/app/models/seller.py
+from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, ForeignKey, JSON, Text, Enum
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+import enum
+
+from app.core.database import Base
+
+
+class ProductCategory(str, enum.Enum):
+    FOOD = "food"
+    TOYS = "toys"
+    ACCESSORIES = "accessories"
+    GROOMING = "grooming"
+    HEALTH = "health"
+    OTHER = "other"
+
+
+class Seller(Base):
+    __tablename__ = "sellers"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True)
+    business_name = Column(String, nullable=False)
+    business_type = Column(String)
+    gst_number = Column(String, unique=True)
+    pan_number = Column(String)
+    bank_account = Column(JSON)  # Encrypted bank details
+    commission_rate = Column(Float, default=10.0)  # Platform commission %
+    total_earnings = Column(Float, default=0)
+    pending_earnings = Column(Float, default=0)
+    is_verified = Column(Boolean, default=False)
+    verified_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    
+    # Relationships
+    user = relationship("User", back_populates="seller")
+    products = relationship("Product", back_populates="seller")
+    orders = relationship("Order", back_populates="seller")
+
+
+class Product(Base):
+    __tablename__ = "products"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    seller_id = Column(Integer, ForeignKey("sellers.id"))
+    name = Column(String, nullable=False, index=True)
+    description = Column(Text)
+    category = Column(Enum(ProductCategory), nullable=False)
+    sku = Column(String, unique=True, index=True)
+    price = Column(Float, nullable=False)
+    compare_price = Column(Float)  # Original price for discount display
+    stock = Column(Integer, default=0)
+    low_stock_threshold = Column(Integer, default=10)
+    images = Column(JSON)  # Array of image URLs
+    specifications = Column(JSON)  # Product specs
+    weight = Column(Float)  # In kg
+    dimensions = Column(JSON)  # {length, width, height}
+    is_featured = Column(Boolean, default=False)
+    is_active = Column(Boolean, default=True)
+    views = Column(Integer, default=0)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    
+    # Relationships
+    seller = relationship("Seller", back_populates="products")
+    orders = relationship("Order", back_populates="product")
+    reviews = relationship("Review", back_populates="product")
+
+
+# backend/app/models/breeder.py - Enhanced
+from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, ForeignKey, JSON, Text, Enum
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+import enum
+
+from app.core.database import Base
+
+
+class LicenseStatus(str, enum.Enum):
+    NOT_SUBMITTED = "not_submitted"
+    PENDING = "pending"
+    VERIFIED = "verified"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
+class OrderStatus(str, enum.Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    CONFIRMED = "confirmed"
+    IN_TRANSIT = "in_transit"
+    DELIVERED = "delivered"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    DISPUTED = "disputed"
+
+
+class Breeder(Base):
+    __tablename__ = "breeders"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True)
+    kennel_name = Column(String)
+    license_number = Column(String, unique=True)
+    license_status = Column(Enum(LicenseStatus), default=LicenseStatus.NOT_SUBMITTED)
+    license_verified_at = Column(DateTime(timezone=True))
+    can_sell_products = Column(Boolean, default=True)  # Breeders can also sell products
+    total_sales = Column(Integer, default=0)
+    total_earnings = Column(Float, default=0)
+    rating = Column(Float, default=0)
+    review_count = Column(Integer, default=0)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    
+    # Relationships
+    user = relationship("User", back_populates="breeder")
+    pets = relationship("Pet", back_populates="breeder")
+    products = relationship("Product", secondary="breeder_products", back_populates="breeders")
+    orders = relationship("Order", back_populates="breeder")
+    reviews = relationship("Review", back_populates="breeder")
+    license_verifications = relationship("LicenseVerification", back_populates="breeder")
+
+
+class LicenseVerification(Base):
+    __tablename__ = "license_verifications"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    breeder_id = Column(Integer, ForeignKey("breeders.id"))
+    license_number = Column(String, nullable=False)
+    issuing_authority = Column(String, nullable=False)
+    issue_date = Column(DateTime(timezone=True), nullable=False)
+    expiry_date = Column(DateTime(timezone=True), nullable=False)
+    document_urls = Column(JSON)  # Array of document URLs
+    status = Column(Enum(LicenseStatus), default=LicenseStatus.PENDING)
+    submitted_at = Column(DateTime(timezone=True), server_default=func.now())
+    reviewed_by = Column(Integer, ForeignKey("users.id"))
+    reviewed_at = Column(DateTime(timezone=True))
+    admin_notes = Column(Text)
+    rejection_reason = Column(Text)
+    
+    # Relationships
+    breeder = relationship("Breeder", back_populates="license_verifications")
+    reviewer = relationship("User")
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    order_number = Column(String, unique=True, index=True)
+    pet_id = Column(Integer, ForeignKey("pets.id"), nullable=True)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=True)
+    buyer_id = Column(Integer, ForeignKey("users.id"))
+    breeder_id = Column(Integer, ForeignKey("breeders.id"), nullable=True)
+    seller_id = Column(Integer, ForeignKey("sellers.id"), nullable=True)
+    
+    # Order details
+    amount = Column(Float, nullable=False)
+    quantity = Column(Integer, default=1)
+    payment_status = Column(String, default="pending")
+    payment_method = Column(String)
+    status = Column(Enum(OrderStatus), default=OrderStatus.PENDING)
+    
+    # Delivery
+    delivery_address = Column(JSON)
+    delivery_method = Column(String)
+    tracking_number = Column(String)
+    delivery_partner = Column(String)
+    
+    # Timestamps
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    confirmed_at = Column(DateTime(timezone=True))
+    shipped_at = Column(DateTime(timezone=True))
+    delivered_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+    cancelled_at = Column(DateTime(timezone=True))
+    
+    # Relationships
+    pet = relationship("Pet", back_populates="orders")
+    product = relationship("Product", back_populates="orders")
+    buyer = relationship("User", back_populates="orders")
+    breeder = relationship("Breeder", back_populates="orders")
+    seller = relationship("Seller", back_populates="orders")
+    payment = relationship("Payment", back_populates="order", uselist=False)
+    escrow = relationship("EscrowTransaction", back_populates="order", uselist=False)
+
+
+# backend/app/models/payment.py
+from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, ForeignKey, JSON, Text, Enum
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+import enum
+
+from app.core.database import Base
+
+
+class PaymentStatus(str, enum.Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    REFUNDED = "refunded"
+    PARTIALLY_REFUNDED = "partially_refunded"
+
+
+class EscrowStatus(str, enum.Enum):
+    ACTIVE = "active"
+    RELEASED = "released"
+    DISPUTED = "disputed"
+    REFUNDED = "refunded"
+    EXPIRED = "expired"
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), unique=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    
+    # Payment details
+    amount = Column(Float, nullable=False)
+    processing_fee = Column(Float, default=0)
+    escrow_fee = Column(Float, default=0)
+    currency = Column(String, default="INR")
+    payment_method = Column(String)  # card, netbanking, upi, wallet
+    emi_months = Column(Integer, nullable=True)
+    
+    # Razorpay
+    razorpay_order_id = Column(String, unique=True, index=True)
+    razorpay_payment_id = Column(String, unique=True)
+    razorpay_signature = Column(String)
+    
+    # Status
+    status = Column(Enum(PaymentStatus), default=PaymentStatus.PENDING)
+    paid_at = Column(DateTime(timezone=True))
+    refunded_at = Column(DateTime(timezone=True))
+    refund_amount = Column(Float, default=0)
+    refund_reason = Column(Text)
+    
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    
+    # Relationships
+    order = relationship("Order", back_populates="payment")
+    user = relationship("User")
+    escrow = relationship("EscrowTransaction", back_populates="payment", uselist=False)
+
+
+class EscrowTransaction(Base):
+    __tablename__ = "escrow_transactions"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    payment_id = Column(Integer, ForeignKey("payments.id"), unique=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), unique=True)
+    
+    # Escrow details
+    amount = Column(Float, nullable=False)
+    status = Column(Enum(EscrowStatus), default=EscrowStatus.ACTIVE)
+    release_date = Column(DateTime(timezone=True))  # Auto-release date
+    
+    # Release/Dispute
+    released_at = Column(DateTime(timezone=True))
+    released_by = Column(Integer, ForeignKey("users.id"))
+    disputed_at = Column(DateTime(timezone=True))
+    disputed_by = Column(Integer, ForeignKey("users.id"))
+    dispute_reason = Column(Text)
+    dispute_resolution = Column(Text)
+    resolved_at = Column(DateTime(timezone=True))
+    resolved_by = Column(Integer, ForeignKey("users.id"))
+    
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    
+    # Relationships
+    payment = relationship("Payment", back_populates="escrow")
+    order = relationship("Order", back_populates="escrow")
+
+
+# backend/app/schemas/seller.py
+from pydantic import BaseModel
+from typing import Optional, List, Dict
+from datetime import datetime
+
+from app.models.seller import ProductCategory
+
+
+class ProductCreate(BaseModel):
+    name: str
+    description: Optional[str]
+    category: ProductCategory
+    sku: str
+    price: float
+    compare_price: Optional[float]
+    stock: int
+    low_stock_threshold: int = 10
+    specifications: Optional[Dict]
+    weight: Optional[float]
+    dimensions: Optional[Dict]
+    is_featured: bool = False
+    is_active: bool = True
+
+
+class ProductUpdate(BaseModel):
+    name: Optional[str]
+    description: Optional[str]
+    category: Optional[ProductCategory]
+    price: Optional[float]
+    compare_price: Optional[float]
+    stock: Optional[int]
+    low_stock_threshold: Optional[int]
+    specifications: Optional[Dict]
+    weight: Optional[float]
+    dimensions: Optional[Dict]
+    is_featured: Optional[bool]
+    is_active: Optional[bool]
+
+
+class ProductResponse(BaseModel):
+    id: int
+    seller_id: int
+    name: str
+    description: Optional[str]
+    category: str
+    sku: str
+    price: float
+    compare_price: Optional[float]
+    stock: int
+    low_stock_threshold: int
+    images: Optional[List[str]]
+    specifications: Optional[Dict]
+    weight: Optional[float]
+    dimensions: Optional[Dict]
+    is_featured: bool
+    is_active: bool
+    views: int
+    created_at: datetime
+    updated_at: Optional[datetime]
+    
+    class Config:
+        from_attributes = True
+
+
+class SellerDashboard(BaseModel):
+    stats: Dict
+    top_products: List[Dict]
+    recent_orders: List
+    
+    class Config:
+        from_attributes = True
+
+
+class SellerAnalytics(BaseModel):
+    period: str
+    total_revenue: float
+    total_orders: int
+    average_order_value: float
+    conversion_rate: float
+    sales_trend: List[Dict]
+    category_performance: List[Dict]
+
+
+# backend/app/schemas/license.py
+from pydantic import BaseModel
+from typing import Optional, List
+from datetime import datetime
+
+from app.models.breeder import LicenseStatus
+
+
+class LicenseSubmission(BaseModel):
+    license_number: str
+    issuing_authority: str
+    issue_date: datetime
+    expiry_date: datetime
+
+
+class LicenseVerificationResponse(BaseModel):
+    id: int
+    breeder_id: int
+    license_number: str
+    issuing_authority: str
+    issue_date: datetime
+    expiry_date: datetime
+    document_urls: List[str]
+    status: LicenseStatus
+    submitted_at: datetime
+    reviewed_at: Optional[datetime]
+    admin_notes: Optional[str]
+    rejection_reason: Optional[str]
+    
+    class Config:
+        from_attributes = True
+
+
+class LicenseReview(BaseModel):
+    status: LicenseStatus
+    notes: Optional[str]
+    rejection_reason: Optional[str]
+
+
+class AdminLicenseList(BaseModel):
+    verification: LicenseVerificationResponse
+    breeder: Dict
+    
+    class Config:
+        from_attributes = True
+
+
+# backend/app/schemas/payment.py
+from pydantic import BaseModel
+from typing import Optional
+from datetime import datetime
+
+from app.models.payment import PaymentStatus, EscrowStatus
+
+
+class PaymentCreate(BaseModel):
+    order_id: int
+    payment_method: str
+    emi_months: Optional[int] = None
+
+
+class PaymentResponse(BaseModel):
+    payment_id: int
+    razorpay_order_id: str
+    amount: float
+    currency: str
+    key_id: str
+
+
+class PaymentVerification(BaseModel):
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
+class EscrowResponse(BaseModel):
+    id: int
+    payment_id: int
+    order_id: int
+    amount: float
+    status: EscrowStatus
+    release_date: datetime
+    created_at: datetime
+    
+    class Config:
+        from_attributes = True

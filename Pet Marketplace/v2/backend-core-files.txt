@@ -1,0 +1,465 @@
+# backend/app/core/config.py
+from typing import List, Union
+from pydantic_settings import BaseSettings
+from pydantic import AnyHttpUrl, field_validator
+import secrets
+
+
+class Settings(BaseSettings):
+    # Application
+    PROJECT_NAME: str = "PetPals Marketplace"
+    VERSION: str = "1.0.0"
+    API_V1_STR: str = "/api/v1"
+    DEBUG: bool = False
+    
+    # Security
+    SECRET_KEY: str = secrets.token_urlsafe(32)
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    
+    # Database
+    DATABASE_URL: str
+    
+    # Redis
+    REDIS_URL: str = "redis://localhost:6379/0"
+    
+    # CORS
+    BACKEND_CORS_ORIGINS: List[AnyHttpUrl] = []
+    
+    @field_validator("BACKEND_CORS_ORIGINS", mode='before')
+    @classmethod
+    def assemble_cors_origins(cls, v: Union[str, List[str]]) -> Union[List[str], str]:
+        if isinstance(v, str) and not v.startswith("["):
+            return [i.strip() for i in v.split(",")]
+        elif isinstance(v, (list, str)):
+            return v
+        raise ValueError(v)
+    
+    # Email
+    SENDGRID_API_KEY: str = ""
+    EMAILS_FROM_EMAIL: str = "noreply@petpals.com"
+    EMAILS_FROM_NAME: str = "PetPals Marketplace"
+    
+    # SMTP (Alternative to SendGrid)
+    SMTP_TLS: bool = True
+    SMTP_PORT: int = 587
+    SMTP_HOST: str = ""
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    
+    # Twilio
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_PHONE_NUMBER: str = ""
+    
+    # Razorpay
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
+    
+    # AWS S3
+    AWS_ACCESS_KEY_ID: str = ""
+    AWS_SECRET_ACCESS_KEY: str = ""
+    AWS_S3_BUCKET: str = "petpals-marketplace"
+    AWS_REGION: str = "ap-south-1"
+    AWS_S3_CUSTOM_DOMAIN: str = ""
+    
+    # File Upload
+    MAX_UPLOAD_SIZE: int = 5242880  # 5MB
+    ALLOWED_IMAGE_TYPES: List[str] = ["image/jpeg", "image/png", "image/webp"]
+    ALLOWED_DOCUMENT_TYPES: List[str] = ["application/pdf", "image/jpeg", "image/png"]
+    
+    # Admin
+    ADMIN_EMAIL: str = "admin@petpals.com"
+    ADMIN_PASSWORD: str = "admin123"
+    
+    # Feature Flags
+    ENABLE_EMAIL_VERIFICATION: bool = True
+    ENABLE_SMS_OTP: bool = True
+    ENABLE_MFA: bool = True
+    ENABLE_ESCROW: bool = True
+    
+    # Rate Limiting
+    RATE_LIMIT_PER_MINUTE: int = 60
+    RATE_LIMIT_PER_HOUR: int = 1000
+    
+    # Logging
+    LOG_LEVEL: str = "INFO"
+    LOG_FILE: str = "app.log"
+    
+    class Config:
+        env_file = ".env"
+        case_sensitive = True
+
+
+settings = Settings()
+
+
+# backend/app/core/database.py
+from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+import redis
+from typing import Generator
+
+from app.core.config import settings
+
+# PostgreSQL
+engine = create_engine(settings.DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+Base = declarative_base()
+
+# Redis
+redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+
+def get_db() -> Generator:
+    """Dependency to get database session"""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_redis():
+    """Dependency to get Redis client"""
+    return redis_client
+
+
+# backend/app/core/security.py
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Dict, Any
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+import secrets
+import pyotp
+import qrcode
+import io
+import base64
+from PIL import Image
+
+from app.core.config import settings
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify a password against a hash"""
+    return pwd_context.verify(plain_password, hashed_password)
+
+
+def get_password_hash(password: str) -> str:
+    """Hash a password"""
+    return pwd_context.hash(password)
+
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """Create JWT access token"""
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.now(timezone.utc) + expires_delta
+    else:
+        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    
+    to_encode.update({"exp": expire, "type": "access"})
+    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    return encoded_jwt
+
+
+def create_refresh_token(data: dict) -> str:
+    """Create JWT refresh token"""
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({"exp": expire, "type": "refresh"})
+    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    return encoded_jwt
+
+
+def decode_token(token: str) -> Dict[str, Any]:
+    """Decode and verify JWT token"""
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        return payload
+    except JWTError:
+        raise ValueError("Invalid token")
+
+
+def verify_token_type(payload: dict, expected_type: str) -> bool:
+    """Verify token type (access or refresh)"""
+    return payload.get("type") == expected_type
+
+
+def generate_secret_key() -> str:
+    """Generate secret key for MFA"""
+    return pyotp.random_base32()
+
+
+def generate_qr_code(email: str, secret: str) -> str:
+    """Generate QR code for MFA setup"""
+    totp_uri = pyotp.totp.TOTP(secret).provisioning_uri(
+        name=email,
+        issuer_name="PetPals Marketplace"
+    )
+    
+    qr = qrcode.QRCode(version=1, box_size=10, border=5)
+    qr.add_data(totp_uri)
+    qr.make(fit=True)
+    
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf)
+    buf.seek(0)
+    
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def verify_otp(secret: str, otp: str) -> bool:
+    """Verify OTP code"""
+    totp = pyotp.TOTP(secret)
+    return totp.verify(otp, valid_window=1)
+
+
+def generate_backup_codes(count: int = 10) -> list:
+    """Generate backup codes for MFA"""
+    return [secrets.token_hex(4) for _ in range(count)]
+
+
+def validate_password_strength(password: str) -> Dict[str, Any]:
+    """Validate password strength and return entropy info"""
+    if len(password) < 8:
+        return {
+            "valid": False,
+            "entropy": 0,
+            "feedback": ["Password must be at least 8 characters long"]
+        }
+    
+    # Calculate entropy
+    char_space = 0
+    if any(c.islower() for c in password):
+        char_space += 26
+    if any(c.isupper() for c in password):
+        char_space += 26
+    if any(c.isdigit() for c in password):
+        char_space += 10
+    if any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in password):
+        char_space += 32
+    
+    import math
+    entropy = len(password) * math.log2(char_space) if char_space > 0 else 0
+    
+    feedback = []
+    if entropy < 50:
+        feedback.append("Password is too weak")
+    
+    return {
+        "valid": entropy >= 50,
+        "entropy": entropy,
+        "feedback": feedback,
+        "strength": "weak" if entropy < 50 else "fair" if entropy < 75 else "good" if entropy < 100 else "excellent"
+    }
+
+
+def mask_email(email: str) -> str:
+    """Mask email for privacy"""
+    parts = email.split("@")
+    if len(parts) != 2:
+        return email
+    
+    username = parts[0]
+    if len(username) <= 3:
+        masked = username[0] + "*" * (len(username) - 1)
+    else:
+        masked = username[:2] + "*" * (len(username) - 4) + username[-2:]
+    
+    return f"{masked}@{parts[1]}"
+
+
+def mask_phone(phone: str) -> str:
+    """Mask phone number for privacy"""
+    if len(phone) < 10:
+        return phone
+    
+    return phone[:3] + "*" * (len(phone) - 6) + phone[-3:]
+
+
+# backend/app/api/deps.py
+from typing import Optional
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import decode_token
+from app.models.user import User
+from app.models.breeder import Breeder
+from app.models.seller import Seller
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+) -> User:
+    """Get current authenticated user"""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    
+    try:
+        payload = decode_token(token)
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise credentials_exception
+    except (JWTError, ValueError):
+        raise credentials_exception
+    
+    user = db.query(User).filter(User.id == int(user_id)).first()
+    if user is None:
+        raise credentials_exception
+    
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Inactive user"
+        )
+    
+    return user
+
+
+async def get_current_active_user(
+    current_user: User = Depends(get_current_user)
+) -> User:
+    """Get current active user"""
+    if not current_user.is_active:
+        raise HTTPException(status_code=400, detail="Inactive user")
+    return current_user
+
+
+async def get_current_breeder(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+) -> Breeder:
+    """Get current breeder"""
+    if current_user.role != "breeder":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a breeder"
+        )
+    
+    breeder = db.query(Breeder).filter(Breeder.user_id == current_user.id).first()
+    if not breeder:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Breeder profile not found"
+        )
+    
+    return breeder
+
+
+async def get_current_seller(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+) -> Seller:
+    """Get current seller"""
+    if current_user.role not in ["seller", "breeder"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a seller"
+        )
+    
+    # Check if breeder has seller privileges
+    if current_user.role == "breeder":
+        breeder = db.query(Breeder).filter(Breeder.user_id == current_user.id).first()
+        if not breeder or not breeder.can_sell_products:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Breeder not authorized to sell products"
+            )
+        
+        # Get or create seller profile for breeder
+        seller = db.query(Seller).filter(Seller.user_id == current_user.id).first()
+        if not seller:
+            seller = Seller(
+                user_id=current_user.id,
+                business_name=breeder.kennel_name or current_user.name,
+                business_type="Breeder & Seller"
+            )
+            db.add(seller)
+            db.commit()
+            db.refresh(seller)
+    else:
+        seller = db.query(Seller).filter(Seller.user_id == current_user.id).first()
+        if not seller:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Seller profile not found"
+            )
+    
+    return seller
+
+
+async def require_admin(
+    current_user: User = Depends(get_current_user)
+) -> User:
+    """Require admin role"""
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required"
+        )
+    return current_user
+
+
+# backend/app/models/user.py
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Enum
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+import enum
+
+from app.core.database import Base
+
+
+class UserRole(str, enum.Enum):
+    BUYER = "buyer"
+    BREEDER = "breeder"
+    SELLER = "seller"
+    ADMIN = "admin"
+
+
+class User(Base):
+    __tablename__ = "users"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, index=True, nullable=False)
+    name = Column(String, nullable=False)
+    phone = Column(String, unique=True, index=True)
+    role = Column(Enum(UserRole), default=UserRole.BUYER)
+    hashed_password = Column(String, nullable=False)
+    avatar = Column(String)
+    location = Column(String)
+    
+    # Security
+    is_active = Column(Boolean, default=True)
+    is_verified = Column(Boolean, default=False)
+    mfa_enabled = Column(Boolean, default=False)
+    mfa_secret = Column(String)
+    backup_codes = Column(String)  # JSON string
+    
+    # Timestamps
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    last_login = Column(DateTime(timezone=True))
+    
+    # Relationships
+    breeder = relationship("Breeder", back_populates="user", uselist=False)
+    seller = relationship("Seller", back_populates="user", uselist=False)
+    orders = relationship("Order", back_populates="buyer")
+    reviews = relationship("Review", back_populates="user")
+    wishlist = relationship("Wishlist", back_populates="user")
